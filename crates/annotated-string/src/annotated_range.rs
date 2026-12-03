@@ -1,204 +1,93 @@
-use itertools::Itertools;
-use std::cell::Cell;
-use std::collections::{BTreeMap, btree_map};
-use std::fmt;
-use std::iter::Peekable;
-use std::ops::Range;
+use std::{fmt, ops::Range};
 
 use crate::ApplyAnnotation;
 
-#[derive(PartialEq, Eq, PartialOrd, Ord, Default, Clone)]
-struct MutableOffset(Cell<usize>);
-impl MutableOffset {
-	fn new(value: usize) -> Self {
-		Self(Cell::new(value))
-	}
-	fn set(&self, value: usize) {
-		self.0.set(value)
-	}
-	fn get(&self) -> usize {
-		self.0.get()
-	}
-}
-impl fmt::Debug for MutableOffset {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		fmt::Debug::fmt(&self.0.get(), f)
-	}
+const CHUNK: usize = 64;
+
+#[derive(Clone)]
+struct Chunk<D> {
+	len: usize,
+	runs: Vec<(usize, D)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AnnotatedRange<D> {
-	// Segment start => Data
-	// As every segment needs to be annotated (Otherwise, use Option<D>),
-	// no need to keep segment sizes here.
-	//
-	// TODO: Might be done without interior mutability, but BTreeMap provides
-	// no mutable access to the keys.
-	data: BTreeMap<MutableOffset, D>,
+	chunks: Vec<Chunk<D>>,
 	len: usize,
 }
+
 impl<D> Default for AnnotatedRange<D> {
 	fn default() -> Self {
 		Self {
-			data: Default::default(),
-			len: Default::default(),
+			chunks: Vec::new(),
+			len: 0,
 		}
 	}
 }
-fn assert_none<T>(v: Option<T>) {
-	debug_assert!(v.is_none());
+
+impl<D: fmt::Debug> fmt::Debug for AnnotatedRange<D> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_list()
+			.entries(self.iter().map(|(data, range)| (range, data)))
+			.finish()
+	}
 }
-impl<D: Clone> AnnotatedRange<D> {
-	pub fn new() -> Self {
-		Self::default()
+
+fn split_runs<D: Clone>(runs: &mut Vec<(usize, D)>, offset: usize) -> usize {
+	let mut start = 0;
+	for index in 0..runs.len() {
+		if start == offset {
+			return index;
+		}
+		let len = runs[index].0;
+		if offset < start + len {
+			let data = runs[index].1.clone();
+			runs[index].0 = offset - start;
+			runs.insert(index + 1, (start + len - offset, data));
+			return index + 1;
+		}
+		start += len;
 	}
-	pub fn with_size(size: usize, data: D) -> Self {
-		if size == 0 {
-			Self::new()
-		} else {
-			Self {
-				data: [(MutableOffset::new(0), data)].into_iter().collect(),
-				len: size,
-			}
-		}
+	runs.len()
+}
+
+fn remove_runs<D>(runs: &mut Vec<(usize, D)>, offset: usize, take: usize) {
+	let mut first = 0;
+	let mut start = 0;
+	while start + runs[first].0 <= offset {
+		start += runs[first].0;
+		first += 1;
 	}
-	pub fn append(&mut self, size: usize, data: D) {
-		if size == 0 {
-			return;
+	let end = offset + take;
+	if end <= start + runs[first].0 {
+		runs[first].0 -= take;
+		if runs[first].0 == 0 {
+			runs.remove(first);
 		}
-		self.data.insert(MutableOffset::new(self.len), data);
-		self.len += size;
+		return;
 	}
-	pub fn insert(&mut self, pos: usize, value: Self) {
-		if value.len == 0 {
-			return;
-		}
-		if pos == self.len {
-			// Otherwise will fail prev_meta get check on empty buffer.
-			self.data.extend(
-				value
-					.data
-					.into_iter()
-					.map(|(k, v)| (MutableOffset::new(k.get() + self.len), v)),
-			);
-			self.len += value.len;
-			return;
-		}
-		assert!(pos < self.len);
-
-		let (prev_meta, prev_pos) = self
-			.data
-			.range(..=MutableOffset::new(pos))
-			.next_back()
-			.map(|(k, v)| (v, k.get()))
-			.expect("element at idx 0 always has associated meta");
-
-		// .rev() for prevent self-overriding
-		for (key, _) in self.data.range(MutableOffset::new(pos)..).rev() {
-			key.set(key.get() + value.len);
-		}
-
-		if prev_pos < pos {
-			// If not inserting before element, then splitting current meta
-			// at insertion place.
-			assert_none(
-				self.data
-					.insert(MutableOffset::new(pos + value.len), prev_meta.clone()),
-			);
-		}
-
-		for (off, data) in value.data {
-			assert_none(self.data.insert(MutableOffset::new(pos + off.get()), data));
-		}
-		self.len += value.len;
-	}
-	pub fn remove(&mut self, range: Range<usize>) {
-		let pos = range.start;
-		let size = range.len();
-		if size == 0 {
-			return;
-		}
-		assert!(pos <= self.len - size);
-
-		let mut removed_keys = Vec::new();
-		let mut removed_range = self
-			.data
-			.range(MutableOffset::new(pos)..MutableOffset::new(pos + size));
-		let meta = removed_range.next_back().map(|(key, v)| {
-			removed_keys.push(key.get());
-			// TODO: take
-			v.clone()
-		});
-		for (key, _) in removed_range {
-			removed_keys.push(key.get());
-		}
-		for key in removed_keys {
-			self.data.remove(&MutableOffset::new(key));
-		}
-		for (key, _) in self.data.range(MutableOffset::new(pos)..) {
-			key.set(key.get() - size);
-		}
-		self.len -= size;
-		if let Some(meta) = meta
-			&& pos < self.len
-		{
-			// If there is no range starting right after deleted - insert start of meta from what was deleted.
-			self.data.entry(MutableOffset::new(pos)).or_insert(meta);
+	let head = offset - start;
+	let mut last = first;
+	let mut last_start = start;
+	while last_start + runs[last].0 <= end {
+		last_start += runs[last].0;
+		last += 1;
+		if last == runs.len() {
+			break;
 		}
 	}
-	pub fn concat(&mut self, other: Self) {
-		if other.is_empty() {
-			return;
-		}
-		let offset = self.len;
-		self.len += other.len;
-		self.data.extend(other.data.into_iter().map(|(k, v)| {
-			k.set(k.get() + offset);
-			(k, v)
-		}))
+	if last < runs.len() {
+		runs[last].0 -= end - last_start;
 	}
-	pub fn split(mut self, offset: usize) -> (Self, Self) {
-		assert!(offset <= self.len);
-		if offset == 0 {
-			return (Self::new(), self);
-		}
-		if offset == self.len {
-			return (self, Self::new());
-		}
-
-		#[allow(clippy::mutable_key_type, reason = "invariants are held")]
-		let mut other = self.data.split_off(&MutableOffset(Cell::new(offset)));
-
-		// Do we need to clone split element?
-		let mut split_in_the_middle = true;
-
-		for (i, (pos, _)) in other.iter_mut().enumerate() {
-			pos.set(pos.get() - offset);
-			if i == 0 && pos.get() == 0 {
-				split_in_the_middle = false;
-			}
-		}
-
-		if split_in_the_middle {
-			let mid_data = self
-				.data
-				.range(..MutableOffset::new(offset))
-				.next_back()
-				.expect("not empty");
-			assert_none(other.insert(MutableOffset::new(0), mid_data.1.clone()));
-		}
-
-		let other_len = self.len - offset;
-		self.len = offset;
-		(
-			self,
-			Self {
-				data: other,
-				len: other_len,
-			},
-		)
+	let keep_first = head > 0;
+	if keep_first {
+		runs[first].0 = head;
 	}
+	let from = if keep_first { first + 1 } else { first };
+	runs.drain(from..last);
+}
 
+impl<D> AnnotatedRange<D> {
 	pub fn is_empty(&self) -> bool {
 		self.len == 0
 	}
@@ -207,48 +96,206 @@ impl<D: Clone> AnnotatedRange<D> {
 	}
 	pub fn iter(&self) -> Annotations<'_, D> {
 		Annotations {
-			inner: self.data.iter().peekable(),
-			total_size: self.len,
+			chunks: self.chunks.iter(),
+			runs: [].iter(),
+			start: 0,
 		}
-	}
-	pub fn get(&self, pos: usize) -> Option<&D> {
-		self.data
-			.range(..=MutableOffset::new(pos))
-			.next_back()
-			.map(|v| v.1)
-	}
-	// Make sure there is an element at pos
-	fn cut(&mut self, pos: usize) {
-		debug_assert!(pos <= self.len);
-		let mut iter = self.data.range_mut(..=MutableOffset::new(pos));
-		let (item_pos, item_at_pos) = iter.next_back().expect("we always have 0th element");
-		if item_pos.get() == pos {
-			// Already split
-			return;
-		}
-		let data = item_at_pos.clone();
-		self.data.insert(MutableOffset::new(pos), data);
 	}
 }
-impl<D: Clone + PartialEq> AnnotatedRange<D> {
-	// Compare meta at chunks on `(pos..)` and `(..pos-1)`
-	// If it equals - merge those two chunks
-	fn merge_hint(&mut self, pos: usize) {
-		let Some((a, b)) = self
-			.data
-			.range_mut(..=MutableOffset::new(pos))
-			.rev()
-			.next_tuple()
-		else {
-			// pos it at first chunk
-			return;
-		};
-		if a.1 != b.1 {
-			// Inequal - do not merge
+
+impl<D: Clone> AnnotatedRange<D> {
+	pub fn new() -> Self {
+		Self::default()
+	}
+	pub fn with_size(size: usize, data: D) -> Self {
+		let mut out = Self::new();
+		out.append(size, data);
+		out
+	}
+	pub fn append(&mut self, size: usize, data: D) {
+		if size == 0 {
 			return;
 		}
-		// Expand left chunk automatically
-		self.data.remove(&MutableOffset::new(pos));
+		self.len += size;
+		match self.chunks.last_mut() {
+			Some(chunk) if chunk.runs.len() < CHUNK => {
+				chunk.len += size;
+				chunk.runs.push((size, data));
+			}
+			_ => self.chunks.push(Chunk {
+				len: size,
+				runs: vec![(size, data)],
+			}),
+		}
+	}
+
+	fn locate(&self, pos: usize) -> (usize, usize) {
+		let mut start = 0;
+		for (index, chunk) in self.chunks.iter().enumerate() {
+			if pos < start + chunk.len {
+				return (index, pos - start);
+			}
+			start += chunk.len;
+		}
+		(self.chunks.len(), pos - start)
+	}
+
+	fn rebalance(&mut self, index: usize) {
+		let chunk = &mut self.chunks[index];
+		if chunk.runs.len() <= 2 * CHUNK {
+			return;
+		}
+		let rest = chunk.runs.split_off(CHUNK);
+		let moved: usize = rest.iter().map(|(len, _)| len).sum();
+		chunk.len -= moved;
+		self.chunks.insert(
+			index + 1,
+			Chunk {
+				len: moved,
+				runs: rest,
+			},
+		);
+		self.rebalance(index + 1);
+	}
+
+	pub fn insert(&mut self, pos: usize, value: Self) {
+		if value.len == 0 {
+			return;
+		}
+		assert!(pos <= self.len);
+		if pos == self.len {
+			self.concat(value);
+			return;
+		}
+		let (index, offset) = self.locate(pos);
+		let chunk = &mut self.chunks[index];
+		let at = split_runs(&mut chunk.runs, offset);
+		chunk.len += value.len;
+		chunk
+			.runs
+			.splice(at..at, value.chunks.into_iter().flat_map(|c| c.runs));
+		self.len += value.len;
+		self.rebalance(index);
+	}
+
+	pub fn remove(&mut self, range: Range<usize>) {
+		let pos = range.start;
+		let mut size = range.len();
+		if size == 0 {
+			return;
+		}
+		assert!(pos <= self.len - size);
+		self.len -= size;
+		while size > 0 {
+			let (index, offset) = self.locate(pos);
+			let chunk = &mut self.chunks[index];
+			let take = size.min(chunk.len - offset);
+			remove_runs(&mut chunk.runs, offset, take);
+			chunk.len -= take;
+			size -= take;
+			if chunk.runs.is_empty() {
+				self.chunks.remove(index);
+			}
+		}
+	}
+
+	pub fn concat(&mut self, other: Self) {
+		for chunk in other.chunks {
+			for (len, data) in chunk.runs {
+				self.append(len, data);
+			}
+		}
+	}
+
+	pub fn split(mut self, offset: usize) -> (Self, Self) {
+		assert!(offset <= self.len);
+		let right = self.slice(offset..self.len);
+		self.remove(offset..self.len);
+		(self, right)
+	}
+
+	/// Annotations of `range`, as a range of its own starting at 0.
+	pub fn slice(&self, range: Range<usize>) -> Self {
+		assert!(range.start <= range.end && range.end <= self.len);
+		let mut out = Self::new();
+		if range.is_empty() {
+			return out;
+		}
+		let (first, mut skip) = self.locate(range.start);
+		let mut left = range.len();
+		for chunk in &self.chunks[first..] {
+			for (len, data) in &chunk.runs {
+				if skip >= *len {
+					skip -= len;
+					continue;
+				}
+				let take = (len - skip).min(left);
+				skip = 0;
+				out.append(take, data.clone());
+				left -= take;
+				if left == 0 {
+					return out;
+				}
+			}
+		}
+		out
+	}
+
+	pub fn get(&self, pos: usize) -> Option<&D> {
+		if self.len == 0 {
+			return None;
+		}
+		let (index, mut offset) = self.locate(pos.min(self.len - 1));
+		for (len, data) in &self.chunks[index].runs {
+			if offset < *len {
+				return Some(data);
+			}
+			offset -= len;
+		}
+		None
+	}
+	// Make sure a run starts at pos
+	fn cut(&mut self, pos: usize) {
+		debug_assert!(pos <= self.len);
+		if pos == self.len {
+			return;
+		}
+		let (index, offset) = self.locate(pos);
+		split_runs(&mut self.chunks[index].runs, offset);
+		self.rebalance(index);
+	}
+}
+
+impl<D: Clone + PartialEq> AnnotatedRange<D> {
+	// If a run starts at pos and equals the run before it, merge the two
+	fn merge_hint(&mut self, pos: usize) {
+		if pos == 0 || pos >= self.len {
+			return;
+		}
+		let (index, offset) = self.locate(pos);
+		let mut start = 0;
+		let Some(run) = self.chunks[index].runs.iter().position(|(len, _)| {
+			let here = start;
+			start += len;
+			here == offset
+		}) else {
+			return;
+		};
+		let (prev_chunk, prev_run) = if run > 0 {
+			(index, run - 1)
+		} else {
+			(index - 1, self.chunks[index - 1].runs.len() - 1)
+		};
+		if self.chunks[prev_chunk].runs[prev_run].1 != self.chunks[index].runs[run].1 {
+			return;
+		}
+		let (len, _) = self.chunks[index].runs.remove(run);
+		self.chunks[index].len -= len;
+		self.chunks[prev_chunk].runs[prev_run].0 += len;
+		self.chunks[prev_chunk].len += len;
+		if self.chunks[index].runs.is_empty() {
+			self.chunks.remove(index);
+		}
 	}
 }
 
@@ -259,32 +306,45 @@ impl<D: Clone + PartialEq + fmt::Debug> AnnotatedRange<D> {
 	{
 		self.cut(range.start);
 		self.cut(range.end);
-		for (_, meta) in self
-			.data
-			.range_mut(MutableOffset::new(range.start)..MutableOffset::new(range.end))
-		{
-			meta.apply(change);
+		if !range.is_empty() {
+			let (first, mut skip) = self.locate(range.start);
+			let mut left = range.len();
+			'chunks: for chunk in &mut self.chunks[first..] {
+				for (len, data) in &mut chunk.runs {
+					if skip > 0 {
+						skip -= *len;
+						continue;
+					}
+					data.apply(change);
+					left -= *len;
+					if left == 0 {
+						break 'chunks;
+					}
+				}
+			}
 		}
 		self.merge_hint(range.start);
 		self.merge_hint(range.end);
 	}
 }
+
 pub struct Annotations<'a, D> {
-	inner: Peekable<btree_map::Iter<'a, MutableOffset, D>>,
-	total_size: usize,
+	chunks: std::slice::Iter<'a, Chunk<D>>,
+	runs: std::slice::Iter<'a, (usize, D)>,
+	start: usize,
 }
 impl<'a, D> Iterator for Annotations<'a, D> {
 	type Item = (&'a D, Range<usize>);
 
 	fn next(&mut self) -> Option<Self::Item> {
-		let this = self.inner.next()?;
-		let offset_of_this = this.0.get();
-		let offset_of_next = self
-			.inner
-			.peek()
-			.map(|v| v.0.get())
-			.unwrap_or(self.total_size);
-		Some((this.1, offset_of_this..offset_of_next))
+		loop {
+			if let Some((len, data)) = self.runs.next() {
+				let start = self.start;
+				self.start += len;
+				return Some((data, start..self.start));
+			}
+			self.runs = self.chunks.next()?.runs.iter();
+		}
 	}
 }
 
@@ -307,4 +367,27 @@ fn remove_tail_leaves_no_empty_range() {
 
 	data.remove(0..1);
 	assert_eq!(data.iter().count(), 0);
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+struct Shade(u8);
+
+#[cfg(test)]
+impl ApplyAnnotation<u8> for Shade {
+	fn apply(&mut self, change: &u8) {
+		self.0 = *change;
+	}
+}
+
+#[test]
+fn annotating_up_to_the_end_leaves_no_empty_range() {
+	let mut data = AnnotatedRange::with_size(4, Shade(0));
+	data.apply_meta(2..4, &1);
+	assert_eq!(
+		data.iter().collect::<Vec<_>>(),
+		[(&Shade(0), 0..2), (&Shade(1), 2..4)]
+	);
+	data.apply_meta(2..4, &0);
+	assert_eq!(data.iter().collect::<Vec<_>>(), [(&Shade(0), 0..4)]);
 }

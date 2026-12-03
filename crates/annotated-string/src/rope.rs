@@ -179,25 +179,26 @@ impl<M: Clone> AnnotatedRope<M> {
 			Ordering::Equal => {}
 		}
 	}
-	pub fn split_at(self, pos: usize) -> (Self, Self) {
-		let rope = self.rope.into_inner();
-		let mut left = rope.clone();
-		left.remove(pos..left.len_chars());
-		let mut right = rope;
-		right.remove(0..pos);
-
-		let meta = self.annotations.clone();
-		let (meta_left, meta_right) = meta.split(pos);
-		(
-			AnnotatedRope {
-				rope: left.into(),
-				annotations: meta_left,
-			},
-			AnnotatedRope {
-				rope: right.into(),
-				annotations: meta_right,
-			},
-		)
+	/// The text and annotations of `range`, without copying the rest.
+	pub fn slice(&self, range: impl RangeBounds<usize>) -> Self {
+		let range = bounds_to_exclusive(range, self.len());
+		assert!(
+			range.start <= range.end && range.end <= self.len(),
+			"slice out of range"
+		);
+		let mut rope = JumpRope::new();
+		for part in self.rope.borrow().slice_substrings(range.clone()) {
+			rope.insert(rope.len_chars(), part);
+		}
+		Self {
+			rope: rope.into(),
+			annotations: self.annotations.slice(range),
+		}
+	}
+	pub fn split_at(mut self, pos: usize) -> (Self, Self) {
+		let right = self.slice(pos..);
+		self.remove(pos..);
+		(self, right)
 	}
 	pub fn index_of(&self, char: char) -> Option<usize> {
 		self.chars().position(|v| v == char)

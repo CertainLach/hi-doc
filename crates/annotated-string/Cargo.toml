@@ -2,15 +2,17 @@
 name = "annotated-string"
 description = "String with ability to annotate (format) its individual fragments"
 edition = "2024"
-version = "0.4.2"
+version = "0.4.3"
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
 hi-doc-jumprope = { workspace = true, optional = true }
 
-itertools.workspace = true
 ouroboros.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
 
 [features]
 default = ["rope"]
